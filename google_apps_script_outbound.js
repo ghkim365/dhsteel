@@ -548,15 +548,22 @@ function scanBounceEmails() {
   }
 
   // ── 2. mail_log 맵 구성 ──
-  var logRowMap     = {}; // 이메일 → 시트 행번호
-  var alreadyFailed = {}; // 이미 실패 처리된 이메일
+  var logRowMap     = {}; // 이메일 → 가장 최근 발송 행번호
+  var logTimeMap    = {}; // 이메일 → 가장 최근 발송 시각(ms)
+  var alreadyFailed = {}; // 가장 최근 발송이 이미 '실패'로 처리된 이메일
   var lRows = logSheet.getDataRange().getValues();
   for (var l = 1; l < lRows.length; l++) {
     var le = (lRows[l][4] || '').toString().trim().toLowerCase();
     var ls = (lRows[l][6] || '').toString().trim();
     if (!le) continue;
+    var lt = new Date(lRows[l][2]).getTime();
+    if (isNaN(lt)) lt = 0;
+    // 같은 이메일의 여러 발송 이력 중 '가장 최근' 행 기준으로만 판단한다.
+    // (과거에 한 번 반송된 업체의 재반송이 영구히 무시되던 문제 방지)
+    if (logRowMap[le] && lt < logTimeMap[le]) continue;
     logRowMap[le] = l + 1;
-    if (ls === '실패') alreadyFailed[le] = true;
+    logTimeMap[le] = lt;
+    alreadyFailed[le] = (ls === '실패');
   }
 
   // ── 3. 라벨 확보 ──
@@ -567,23 +574,29 @@ function scanBounceEmails() {
   var BOUNCE_RE = /주소를 찾을 수 없|메일이 전송되지 않|받을 수 없어|찾지 못하여|전송되지 않았|delivery.{0,30}fail|undeliverable|배달.*실패|no such user|user.*not found|does not exist|invalid.*address|도메인.*찾지|도메인.*없|no mx|mailbox.*full|over quota|spam|blocked|rejected|차단|temporarily|connection.*refused/i;
 
   var visited    = {};
+  var startedAt  = Date.now();
+  var TIME_LIMIT = 270000; // 4.5분 (Apps Script 6분 제한 전에 안전하게 종료)
+  var timedOut   = false;
   var newRecords = 0;
   var newDetails = [];
 
   // ── 5. 검색 쿼리 ──
   // 쿼리1: 우리 발송 스레드 전체 (라벨 제외 없음 - 이미 라벨된 것도 재검토)
   // → alreadyFailed 로 중복 방지
+  // [중요] 실제 반송(DSN) 메일 쿼리를 먼저, 무거운 '발송 스레드 전체' 쿼리는 맨 마지막에 실행한다.
+  // (발송 스레드가 쌓이면 첫 쿼리에서 실행시간이 소진되어 반송 쿼리에 도달하지 못하던 문제 방지)
   var queries = [
-    '"[대흥정밀]" "귀사" newer_than:30d',
     'from:(mailer-daemon@googlemail.com) newer_than:30d -label:' + LABEL,
+    'from:(mailer-daemon) newer_than:30d -label:' + LABEL,
     'from:(postmaster) newer_than:30d -label:' + LABEL,
     'subject:("Delivery Status Notification") newer_than:30d -label:' + LABEL,
     'subject:("배달 실패") newer_than:30d -label:' + LABEL,
     'subject:("배달 상태 알림") newer_than:30d -label:' + LABEL,
-    'subject:(Undeliverable) newer_than:30d -label:' + LABEL
+    'subject:(Undeliverable) newer_than:30d -label:' + LABEL,
+    '"[대흥정밀]" "귀사" newer_than:30d'
   ];
 
-  for (var q = 0; q < queries.length; q++) {
+  for (var q = 0; q < queries.length && !timedOut; q++) {
     var threads;
     try {
       threads = GmailApp.search(queries[q], 0, 200);
@@ -593,6 +606,11 @@ function scanBounceEmails() {
     }
 
     for (var t = 0; t < threads.length; t++) {
+      if (Date.now() - startedAt > TIME_LIMIT) {
+        timedOut = true;
+        Logger.log('[반송스캔] 실행시간 한도 도달 — 현재까지 결과를 저장하고 종료 (쿼리 ' + (q + 1) + '/' + queries.length + ')');
+        break;
+      }
       var thread = threads[t];
       var tid    = thread.getId();
       if (visited[tid]) continue;
@@ -621,11 +639,13 @@ function scanBounceEmails() {
         if (!isSystemBounceSender && !BOUNCE_RE.test(combined)) continue;
 
         var errType = classifyBounceError(combined);
+        // 반송 메일 수신 시각이 해당 업체의 가장 최근 발송보다 이전이면(과거 반송) 무시
+        var msgTime = msg.getDate().getTime();
 
         // ── 방법 A: 스레드 제목의 회사명으로 매칭 (최우선) ──
         if (companyFromSubject) {
           var cinfo = companyNameMap[companyFromSubject.toLowerCase()];
-          if (cinfo && cinfo.email && !alreadyFailed[cinfo.email]) {
+          if (cinfo && cinfo.email && !alreadyFailed[cinfo.email] && msgTime >= (logTimeMap[cinfo.email] || 0)) {
             applyBounceLog(logSheet, logRowMap, emailMap, cinfo.email, errType);
             alreadyFailed[cinfo.email] = true;
             newRecords++;
@@ -641,6 +661,7 @@ function scanBounceEmails() {
         for (var f = 0; f < found.length; f++) uniq[found[f].toLowerCase()] = true;
         for (var bounced in uniq) {
           if (!emailMap[bounced] || alreadyFailed[bounced]) continue;
+          if (msgTime < (logTimeMap[bounced] || 0)) continue; // 과거 반송 메일은 최근 발송분에 적용하지 않음
           applyBounceLog(logSheet, logRowMap, emailMap, bounced, errType);
           alreadyFailed[bounced] = true;
           newRecords++;
