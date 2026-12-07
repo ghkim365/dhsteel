@@ -3756,7 +3756,45 @@
 
         // CORS 회피를 위한 JSONP 통신 헬퍼 함수 (로컬 file:// 실행 대응, 15초 타임아웃)
         // GAS 응답이 150KB+ 이고 모바일/콜드스타트 시 5초를 넘기는 경우가 있어 15초로 상향
-        function fetchJSONP(url, callbackName) {
+        // 1차: <script> JSONP, 실패(차단/네트워크/타임아웃) 시 2차: fetch(redirect:follow)로 자동 폴백
+        async function fetchJSONP(url, callbackName) {
+            try {
+                return await fetchJSONPScript(url, callbackName);
+            } catch (scriptErr) {
+                console.warn('JSONP 스크립트 로드 실패 → fetch 폴백 시도:', scriptErr);
+                try {
+                    return await fetchGASText(url, callbackName);
+                } catch (fetchErr) {
+                    console.error('fetch 폴백도 실패:', fetchErr);
+                    throw new Error('스크립트 로드 실패 및 fetch 폴백 실패: ' + ((fetchErr && fetchErr.message) || '네트워크/차단'));
+                }
+            }
+        }
+
+        // fetch 폴백: 응답(callback(...) 래핑 또는 순수 JSON)을 텍스트로 받아 파싱
+        async function fetchGASText(url, callbackName) {
+            const cb = `${callbackName}_f${Date.now()}`;
+            const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+            const timer = setTimeout(() => { if (ctrl) ctrl.abort(); }, 20000);
+            try {
+                const res = await fetch(`${url}${url.includes('?') ? '&' : '?'}callback=${cb}`, {
+                    method: 'GET', redirect: 'follow', credentials: 'omit', cache: 'no-store',
+                    signal: ctrl ? ctrl.signal : undefined
+                });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                const text = (await res.text()).trim();
+                const a = text.indexOf('(');
+                const b = text.lastIndexOf(')');
+                const json = (text.startsWith('{') || text.startsWith('[')) ? text
+                    : (a > -1 && b > a ? text.slice(a + 1, b) : null);
+                if (json === null) throw new Error('응답 형식 오류(JSON/JSONP 아님)');
+                return JSON.parse(json);
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        function fetchJSONPScript(url, callbackName) {
             return new Promise((resolve, reject) => {
                 const uniqueCallbackName = `${callbackName}_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
                 let done = false;
