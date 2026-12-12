@@ -4,13 +4,16 @@
  * [mail_log 시트 컬럼] A=체크, B=연번, C=발송일자, D=회사명, E=이메일, F=발송회차, G=발송상태, H=세부결과, I=비고
  */
 
-var BASE_URL = "https://dhsteel.pages.dev/";
+var BASE_URL = "https://dhsteel.pages.dev/catalog/";
+var TEST_EMAIL = "web365@naver.com";
 var SS_ID = "1kEdvR2hLPBc60vkNwq_ArqOGn0In5J-nN2LCoj2tMic";
 
 function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('대흥 아웃바운드')
-    .addItem('선택 제안서 발송 (v1/v2 자동분기)', 'sendOutboundEmails')
+    .addItem('🧪 [테스트 발송] web365@naver.com 1건 즉시 발송 (v2 제안서)', 'sendTestProposal')
+    .addSeparator()
+    .addItem('🚀 선택 제안서 발송 (v1/v2 자동분기)', 'sendOutboundEmails')
     .addSeparator()
     .addItem('☑️ 2회차 리마인드 대상(122개사) 자동 체크', 'selectSecondRoundTargets')
     .addItem('⬜ 전체 체크박스 선택 해제', 'uncheckAllRows')
@@ -20,6 +23,53 @@ function onOpen() {
     .addItem('📧 반송 메일 지금 스캔', 'scanBounceEmails')
     .addItem('⏰ 자동 스캔 트리거 설치 (1회)', 'installBounceScanner')
     .addToUi();
+}
+
+/**
+ * 🧪 본발송 전 테스트 발송 (web365@naver.com 1건 즉시 발송 — 시트 데이터 변경 없음)
+ */
+function sendTestProposal() {
+  var ui = SpreadsheetApp.getUi();
+  var templateUrl = BASE_URL + "templates/dhsteel_proposal_v2.html";
+
+  try {
+    var resp = UrlFetchApp.fetch(templateUrl, { muteHttpExceptions: true });
+    var code = resp.getResponseCode();
+    if (code !== 200) {
+      ui.alert('❌ 테스트 발송 실패\n\n템플릿 로드 실패: HTTP ' + code + '\nURL: ' + templateUrl);
+      return;
+    }
+
+    var rawHtml = resp.getContentText("UTF-8");
+    var m = new Date().getMonth() + 1;
+    var seasonGreeting = (m >= 3 && m <= 5) ? "따스한 봄기운이 가득한"
+      : (m >= 6 && m <= 8) ? "무더운 여름철 건강에 유의하시길 바라는"
+      : (m >= 9 && m <= 11) ? "결실의 계절 가을을 맞이하는"
+      : "추운 겨울철 건강과 평안이 함께하시길 바라는";
+
+    var testCompany = "(주)대흥정밀 테스트";
+    var title = "[테스트][대흥정밀] " + testCompany + " 귀사 파이프 임가공 견적 및 납기 지원 안내 (정기 리마인드)";
+    var body = rawHtml
+      .replace(/{회사명}/g, testCompany)
+      .replace(/{계절인사}/g, seasonGreeting);
+
+    GmailApp.sendEmail(
+      TEST_EMAIL,
+      title,
+      "본 메일은 HTML 형식입니다.",
+      { htmlBody: body }
+    );
+
+    ui.alert(
+      '✅ 테스트 발송 완료!\n\n' +
+      '• 수신 이메일: ' + TEST_EMAIL + '\n' +
+      '• 템플릿: dhsteel_proposal_v2.html (HTTP 200 정상)\n' +
+      '• 시트 데이터(체크박스/로그)는 변경되지 않았습니다.\n\n' +
+      '메일함에서 디자인과 링크를 확인하신 후 [선택 제안서 발송]을 진행해 주세요.'
+    );
+  } catch (e) {
+    ui.alert('❌ 테스트 발송 중 오류 발생:\n\n' + e.toString());
+  }
 }
 
 /**
